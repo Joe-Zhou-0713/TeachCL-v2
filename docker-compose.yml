@@ -1,0 +1,8 @@
+services:
+  teachcl:
+    build: .
+    container_name: teachcl
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:${TEACHCL_PORT:-8501}:8501"

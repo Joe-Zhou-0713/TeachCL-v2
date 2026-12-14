@@ -18,6 +18,10 @@ from feedback_generator import generate_feedback
 from interaction_tracker import code_interaction
 from llm_client import MODEL_NAME, conversation_input, stream_openai
 from pattern_detector import detect_interaction_pattern
+from postgres_store import (
+    DatabaseNotConfiguredError,
+    save_session_record,
+)
 from prompts import CHATBOT_PROMPT
 from sosci_context import SoSciContextError, read_sosci_context
 from visualization.percentage_chart import (
@@ -27,13 +31,36 @@ from visualization.percentage_chart import (
 
 
 def _conversation_record(status="in_progress"):
-    return build_conversation_record(
+    record = build_conversation_record(
         st.session_state.conversation_history,
         st.session_state.participant_id,
         st.session_state.research_session_id,
         st.session_state.session_started_at,
         status=status,
     )
+    if sosci_context:
+        record["study_context"] = sosci_context.to_record()
+        record["filename_prefix"] = sosci_context.filename_prefix
+    return record
+
+
+def _persist_record(record):
+    """Best-effort database save; the downloadable record remains available."""
+    try:
+        save_session_record(record)
+    except DatabaseNotConfiguredError:
+        st.session_state.database_saved = False
+        st.session_state.database_error = "not_configured"
+        return False
+    except Exception as error:
+        # Keep connection details and transcript contents out of the UI.
+        st.session_state.database_saved = False
+        st.session_state.database_error = type(error).__name__
+        return False
+    st.session_state.database_saved = True
+    st.session_state.database_error = None
+    st.session_state.database_saved_at = utc_now()
+    return True
 
 
 def _render_auto_download(record):
@@ -85,7 +112,8 @@ if previous_context_key != "__unset__" and previous_context_key != context_key:
         "conversation_history", "analysis", "chart_bytes", "collaboration_completed",
         "analysis_record", "analysis_stage", "completed_session_record",
         "download_dispatched", "session_started_at", "participant_id",
-        "research_session_id",
+        "research_session_id", "database_saved", "database_error",
+        "database_saved_at",
     ):
         st.session_state.pop(key, None)
 st.session_state["_participant_context_key"] = context_key
@@ -111,6 +139,9 @@ defaults = {
     "analysis_stage": {},
     "completed_session_record": None,
     "download_dispatched": False,
+    "database_saved": None,
+    "database_error": None,
+    "database_saved_at": None,
     "api_key": "",
 }
 for key, default in defaults.items():
@@ -124,7 +155,7 @@ with st.sidebar:
         "OpenAI API key", type="password", key="api_key", placeholder="sk-...",
         help="Used for this browser session and not written to project files.",
     )
-    if st.button("Start a new conversation"):
+    if not sosci_context and st.button("Start a new conversation"):
         st.session_state.conversation_history = []
         st.session_state.participant_id = (
             sosci_context.participant_code
@@ -142,6 +173,9 @@ with st.sidebar:
         st.session_state.analysis_stage = {}
         st.session_state.completed_session_record = None
         st.session_state.download_dispatched = False
+        st.session_state.database_saved = None
+        st.session_state.database_error = None
+        st.session_state.database_saved_at = None
         st.rerun()
 
 for message in st.session_state.conversation_history:
@@ -161,6 +195,7 @@ if user_input:
     st.session_state.conversation_history.append({"role": "user", "content": user_input, "timestamp": timestamp})
     with st.chat_message("user"):
         st.markdown(user_input)
+    _persist_record(_conversation_record(status="in_progress"))
     streamed_chunks = []
 
     def _response_chunks():
@@ -179,6 +214,7 @@ if user_input:
             "role": "assistant", "content": reply,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         })
+        _persist_record(_conversation_record(status="in_progress"))
     except Exception as error:
         if streamed_chunks:
             partial_reply = "".join(streamed_chunks)
@@ -187,6 +223,7 @@ if user_input:
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "partial": True,
             })
+            _persist_record(_conversation_record(status="partial"))
         st.error(f"Could not generate a response: {error}")
 
 st.divider()
@@ -269,6 +306,7 @@ if st.button(
                 completed_record["study_context"] = sosci_context.to_record()
                 completed_record["filename_prefix"] = sosci_context.filename_prefix
             st.session_state.completed_session_record = completed_record
+            _persist_record(completed_record)
             st.session_state.collaboration_completed = True
     except Exception as error:
         record["analysis_status"] = "partial"
@@ -286,7 +324,7 @@ if analysis or st.session_state.chart_bytes:
     st.divider()
     st.subheader("Visual reflection")
     if st.session_state.chart_bytes:
-        st.image(st.session_state.chart_bytes, use_container_width=True)
+        st.image(st.session_state.chart_bytes, width="stretch")
         st.caption("Percentages show the distribution of recognized interaction codes across teacher turns; they are not a rating of teaching ability.")
     else:
         st.info("No recognized interaction codes were found, so a percentage chart could not be generated.")
@@ -299,4 +337,19 @@ if analysis or st.session_state.chart_bytes:
     elif st.session_state.chart_bytes:
         st.info("The visualization is ready. Feedback generation did not finish; retry the collaboration analysis to complete it.")
     if st.session_state.get("completed_session_record"):
+        if st.session_state.database_saved:
+            st.success("This session is saved to the PostgreSQL database.")
+        elif st.session_state.database_error == "not_configured":
+            st.warning(
+                "PostgreSQL is not configured, so this session is only in the downloaded ZIP. "
+                "Keep the ZIP as the saved copy."
+            )
+        else:
+            st.warning(
+                "The database save did not succeed. The ZIP download is still available; "
+                "check the PostgreSQL connection before relying on cloud storage."
+            )
+            if st.button("Retry database save", key="retry_database_save"):
+                _persist_record(st.session_state.completed_session_record)
+                st.rerun()
         _render_auto_download(st.session_state.completed_session_record)
