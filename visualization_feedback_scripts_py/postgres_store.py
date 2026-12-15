@@ -1,10 +1,4 @@
-"""PostgreSQL persistence for TeachCL conversation and analysis records.
-
-Configure a connection string with the ``DATABASE_URL`` environment variable,
-or in Streamlit secrets as ``[postgres] url = "postgresql://..."``. For a
-local PostgreSQL instance, ``sslmode`` can be set to ``disable`` in the secrets
-table; cloud connections default to TLS with ``sslmode=require``.
-"""
+"""PostgreSQL storage for separate SoSci attempts and their messages."""
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -17,12 +11,10 @@ class DatabaseNotConfiguredError(RuntimeError):
 
 
 def _configured_settings():
-    """Return the DSN and SSL mode without exposing credentials to callers."""
     dsn = os.environ.get("DATABASE_URL", "").strip()
     sslmode = os.environ.get("POSTGRES_SSLMODE", "").strip()
     if dsn:
         return dsn, sslmode or "require"
-
     try:
         import streamlit as st
 
@@ -32,215 +24,117 @@ def _configured_settings():
             sslmode = str(postgres.get("sslmode", "")).strip()
             if dsn:
                 return dsn, sslmode or "require"
-        # Also accept a simple root-level secret for deployments using env style.
         dsn = str(st.secrets.get("DATABASE_URL", "")).strip()
         if dsn:
             return dsn, sslmode or "require"
     except Exception:
-        # A missing Streamlit secrets file is normal for a standalone install.
         pass
     return "", ""
-
-
-def is_configured():
-    """Return whether a PostgreSQL DSN is available."""
-    dsn, _ = _configured_settings()
-    return bool(dsn)
 
 
 @contextmanager
 def _connection():
     dsn, sslmode = _configured_settings()
     if not dsn:
-        raise DatabaseNotConfiguredError(
-            "Set DATABASE_URL or configure [postgres].url in Streamlit secrets."
-        )
+        raise DatabaseNotConfiguredError("Configure DATABASE_URL.")
+    import psycopg
+    from psycopg.types.json import Jsonb
 
-    try:
-        import psycopg
-        from psycopg.types.json import Jsonb
-    except ImportError as error:
-        raise RuntimeError(
-            "PostgreSQL support is missing; install the project requirements."
-        ) from error
-
-    connection = psycopg.connect(dsn, connect_timeout=8, sslmode=sslmode)
-    try:
+    with psycopg.connect(dsn, connect_timeout=8, sslmode=sslmode) as connection:
         yield connection, Jsonb
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
-
-
-def _ensure_schema(connection):
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS teachcl_sessions (
-            session_run_id TEXT PRIMARY KEY,
-            participant_code TEXT NOT NULL,
-            arm_code SMALLINT,
-            group_label TEXT,
-            study_phase TEXT,
-            phase_code TEXT,
-            scenario_id TEXT,
-            composite_serial TEXT,
-            filename_prefix TEXT,
-            status TEXT NOT NULL,
-            started_at TIMESTAMPTZ,
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            completed_at TIMESTAMPTZ,
-            analysis_json JSONB NOT NULL DEFAULT '{}'::jsonb
-        )
-        """
-    )
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS teachcl_messages (
-            session_run_id TEXT NOT NULL REFERENCES teachcl_sessions(session_run_id)
-                ON DELETE CASCADE,
-            message_index INTEGER NOT NULL,
-            role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
-            content TEXT NOT NULL,
-            created_at TIMESTAMPTZ,
-            message_status TEXT NOT NULL DEFAULT 'complete',
-            PRIMARY KEY (session_run_id, message_index)
-        )
-        """
-    )
-    connection.execute(
-        "CREATE INDEX IF NOT EXISTS teachcl_sessions_participant_idx "
-        "ON teachcl_sessions (participant_code, study_phase)"
-    )
 
 
 def _as_datetime(value):
     if not value:
         return None
-    if isinstance(value, datetime):
-        result = value
-    else:
-        text = str(value).strip()
-        if text.endswith("Z"):
-            text = text[:-1] + "+00:00"
-        result = datetime.fromisoformat(text)
-    if result.tzinfo is None:
-        result = result.replace(tzinfo=timezone.utc)
-    return result
+    result = value if isinstance(value, datetime) else datetime.fromisoformat(
+        str(value).replace("Z", "+00:00")
+    )
+    return result if result.tzinfo else result.replace(tzinfo=timezone.utc)
+
+
+def allocate_attempt(context):
+    """Create one attempt under a transaction lock, including concurrent opens."""
+    lock_key = json.dumps(
+        [context.participant_code, context.arm_code, context.study_phase],
+        separators=(",", ":"),
+    )
+    with _connection() as (connection, _):
+        connection.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
+        number = connection.execute(
+            """SELECT COALESCE(MAX(attempt_number), 0) + 1
+               FROM teachcl_sessions
+               WHERE participant_code = %s AND arm_code = %s AND study_phase = %s""",
+            (context.participant_code, int(context.arm_code), context.study_phase),
+        ).fetchone()[0]
+        run_id = f"{context.group_label}_{context.participant_code}_{context.study_phase}_RUN{number}"
+        prefix = f"{context.composite_serial}_RUN{number}"
+        connection.execute(
+            """INSERT INTO teachcl_sessions (
+                   session_run_id, sosci_session_run_id, attempt_number,
+                   participant_code, arm_code, group_label, study_phase, phase_code,
+                   scenario_id, composite_serial, filename_prefix, status, started_at
+               ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'in_progress', NOW())""",
+            (run_id, context.session_run_id, number, context.participant_code,
+             int(context.arm_code), context.group_label, context.study_phase,
+             context.phase_code, context.scenario_id, context.composite_serial, prefix),
+        )
+    return run_id, number, prefix
 
 
 def save_session_record(record):
-    """Save or update one session and its messages in a single transaction.
-
-    Call this with an in-progress conversation snapshot after each chatbot
-    turn, then again with the completed record after analysis has finished.
-    ``record`` follows the shape produced by ``conversation_export.py``.
-    """
-    study_context = record.get("study_context") or {}
-    session_run_id = str(
-        study_context.get("session_run_id") or record.get("session_id") or ""
-    ).strip()
-    participant_code = str(
-        study_context.get("participant_code") or record.get("participant_id") or ""
-    ).strip()
-    if not session_run_id:
-        raise ValueError("A session_run_id or session_id is required for storage.")
-    if not participant_code:
-        raise ValueError("A participant code is required for storage.")
-
-    arm_code = study_context.get("arm_code")
-    try:
-        arm_code = int(arm_code) if arm_code not in (None, "") else None
-    except (TypeError, ValueError) as error:
-        raise ValueError("The study arm code must be an integer.") from error
-
+    """Append messages and update analysis for an already allocated attempt."""
+    run_id = record["session_id"]
     messages = record.get("messages") or []
     analysis = {
-        key: record.get(key)
-        for key in ("coding", "pattern", "evidence", "feedback", "visualization")
+        key: record[key]
+        for key in ("coding", "pattern", "evidence", "feedback", "visualization", "percentage_chart")
         if key in record
     }
-    if record.get("analysis") is not None:
-        analysis["analysis"] = record["analysis"]
-
     with _connection() as (connection, Jsonb):
-        _ensure_schema(connection)
-        connection.execute(
-            """
-            INSERT INTO teachcl_sessions (
-                session_run_id, participant_code, arm_code, group_label,
-                study_phase, phase_code, scenario_id, composite_serial,
-                filename_prefix, status, started_at, updated_at, completed_at,
-                analysis_json
-            ) VALUES (
-                %(session_run_id)s, %(participant_code)s, %(arm_code)s,
-                %(group_label)s, %(study_phase)s, %(phase_code)s,
-                %(scenario_id)s, %(composite_serial)s, %(filename_prefix)s,
-                %(status)s, %(started_at)s, NOW(), %(completed_at)s, %(analysis)s
+        row = connection.execute(
+            "SELECT status FROM teachcl_sessions WHERE session_run_id = %s FOR UPDATE",
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("The attempt does not exist.")
+        if row[0] == "completed":
+            if record.get("status") == "completed":
+                return run_id
+            raise ValueError("A completed attempt cannot be changed.")
+        stored = connection.execute(
+            """SELECT message_index, role, content, message_status
+               FROM teachcl_messages WHERE session_run_id = %s ORDER BY message_index""",
+            (run_id,),
+        ).fetchall()
+        incoming = {
+            int(message["message_index"]): (
+                message["role"], str(message.get("content", "")),
+                message.get("message_status", "complete"),
             )
-            ON CONFLICT (session_run_id) DO UPDATE SET
-                participant_code = EXCLUDED.participant_code,
-                arm_code = EXCLUDED.arm_code,
-                group_label = EXCLUDED.group_label,
-                study_phase = EXCLUDED.study_phase,
-                phase_code = EXCLUDED.phase_code,
-                scenario_id = EXCLUDED.scenario_id,
-                composite_serial = EXCLUDED.composite_serial,
-                filename_prefix = EXCLUDED.filename_prefix,
-                status = EXCLUDED.status,
-                updated_at = NOW(),
-                completed_at = COALESCE(EXCLUDED.completed_at, teachcl_sessions.completed_at),
-                analysis_json = CASE
-                    WHEN EXCLUDED.analysis_json = '{}'::jsonb
-                    THEN teachcl_sessions.analysis_json
-                    ELSE EXCLUDED.analysis_json
-                END
-            """,
-            {
-                "session_run_id": session_run_id,
-                "participant_code": participant_code,
-                "arm_code": arm_code,
-                "group_label": study_context.get("group_label"),
-                "study_phase": study_context.get("study_phase"),
-                "phase_code": study_context.get("phase_code"),
-                "scenario_id": study_context.get("scenario_id"),
-                "composite_serial": study_context.get("composite_serial"),
-                "filename_prefix": record.get("filename_prefix")
-                or study_context.get("filename_prefix"),
-                "status": record.get("status", "in_progress"),
-                "started_at": _as_datetime(record.get("created_at")),
-                "completed_at": _as_datetime(record.get("completed_at")),
-                "analysis": Jsonb(analysis),
-            },
-        )
-
-        for fallback_index, message in enumerate(messages, start=1):
-            role = message.get("role")
-            if role not in {"user", "assistant"}:
+            for message in messages
+        }
+        for index, role, content, status in stored:
+            if incoming.get(index) != (role, content, status):
+                raise ValueError("A saved message cannot be replaced or removed.")
+        existing_indices = {item[0] for item in stored}
+        for message in messages:
+            index = int(message["message_index"])
+            if index in existing_indices:
                 continue
-            message_index = int(message.get("message_index") or fallback_index)
             connection.execute(
-                """
-                INSERT INTO teachcl_messages (
-                    session_run_id, message_index, role, content,
-                    created_at, message_status
-                ) VALUES (%s, %s, %s, %s, %s, %s)
-                ON CONFLICT (session_run_id, message_index) DO UPDATE SET
-                    role = EXCLUDED.role,
-                    content = EXCLUDED.content,
-                    created_at = EXCLUDED.created_at,
-                    message_status = EXCLUDED.message_status
-                """,
-                (
-                    session_run_id,
-                    message_index,
-                    role,
-                    str(message.get("content", "")),
-                    _as_datetime(message.get("timestamp")),
-                    message.get("message_status", "partial" if message.get("partial") else "complete"),
-                ),
+                """INSERT INTO teachcl_messages
+                   (session_run_id, message_index, role, content, created_at, message_status)
+                   VALUES (%s, %s, %s, %s, %s, %s)""",
+                (run_id, index, message["role"], str(message.get("content", "")),
+                 _as_datetime(message.get("timestamp")), message.get("message_status", "complete")),
             )
-
-    return session_run_id
+        connection.execute(
+            """UPDATE teachcl_sessions SET status = %s, updated_at = NOW(),
+                   completed_at = COALESCE(%s, completed_at),
+                   analysis_json = CASE WHEN %s THEN %s ELSE analysis_json END
+               WHERE session_run_id = %s""",
+            (record.get("status", "in_progress"), _as_datetime(record.get("completed_at")),
+             bool(analysis), Jsonb(analysis), run_id),
+        )
+    return run_id

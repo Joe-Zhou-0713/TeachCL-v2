@@ -30,7 +30,7 @@ def _parse_json(text):
         return json.loads(match.group(0))
 
 
-def code_interaction(conversation_history, api_key=None):
+def code_interaction(conversation_history):
     """Return per-teacher-turn codes and normalized code frequencies."""
     teacher_turns = [
         {"turn": index, "text": msg.get("content", "")}
@@ -40,7 +40,6 @@ def code_interaction(conversation_history, api_key=None):
     raw = call_openai(
         system_prompt=CODING_PROMPT,
         user_input=json.dumps(teacher_turns, ensure_ascii=False, indent=2),
-        api_key=api_key,
     )
     result = _parse_json(raw)
     turns = result.get("turns", [])

@@ -90,7 +90,6 @@ def generate_feedback(
     conversation_history,
     pattern_result,
     interaction_codes=None,
-    api_key=None,
     teacher_declined=False,
 ):
     """
@@ -106,9 +105,6 @@ def generate_feedback(
 
     interaction_codes : dict or list, optional
         Interaction coding results, if available.
-
-    api_key : str, optional
-        OpenAI API key.
 
     teacher_declined : bool
         Whether the teacher declined to receive feedback.
@@ -153,7 +149,6 @@ def generate_feedback(
     feedback_text = call_openai(
         system_prompt=feedback_prompt,
         user_input=user_input,
-        api_key=api_key,
     )
 
     # Check the output format.

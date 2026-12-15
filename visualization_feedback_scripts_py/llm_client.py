@@ -8,11 +8,16 @@ from openai import OpenAI
 MODEL_NAME = os.getenv("OPENAI_MODEL", "gpt-5.4")
 
 
-def call_openai(system_prompt, user_input, api_key=None):
-    """Call the configured model without persisting the caller's API key."""
-    if not api_key:
-        raise ValueError("An OpenAI API key is required.")
-    client = OpenAI(api_key=api_key)
+def _client():
+    key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("The study OpenAI key is not configured.")
+    return OpenAI(api_key=key)
+
+
+def call_openai(system_prompt, user_input):
+    """Call the configured model using the server's study key."""
+    client = _client()
     response = client.responses.create(
         model=MODEL_NAME,
         instructions=system_prompt,
@@ -21,11 +26,9 @@ def call_openai(system_prompt, user_input, api_key=None):
     return response.output_text
 
 
-def stream_openai(system_prompt, user_input, api_key=None):
+def stream_openai(system_prompt, user_input):
     """Yield response text as the Responses API produces it."""
-    if not api_key:
-        raise ValueError("An OpenAI API key is required.")
-    client = OpenAI(api_key=api_key)
+    client = _client()
     stream = client.responses.create(
         model=MODEL_NAME,
         instructions=system_prompt,

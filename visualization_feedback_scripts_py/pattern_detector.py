@@ -30,7 +30,7 @@ def _parse_json(text):
         return json.loads(match.group(0))
 
 
-def detect_interaction_pattern(conversation_history, coding_result=None, api_key=None):
+def detect_interaction_pattern(conversation_history, coding_result=None):
     payload = {
         "conversation": [
             {"role": m.get("role"), "content": m.get("content", "")}
@@ -42,7 +42,6 @@ def detect_interaction_pattern(conversation_history, coding_result=None, api_key
     raw = call_openai(
         system_prompt=PATTERN_DETECTION_PROMPT,
         user_input=json.dumps(payload, ensure_ascii=False, indent=2),
-        api_key=api_key,
     )
     result = _parse_json(raw)
     pattern = result.get("pattern", "insufficient_evidence")
