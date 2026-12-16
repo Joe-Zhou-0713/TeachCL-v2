@@ -25,12 +25,16 @@ with the one provisioned by the administrator.
 
 ```sql
 GRANT USAGE ON SCHEMA public TO teachcl_runtime;
-GRANT SELECT, INSERT, UPDATE, DELETE ON teachcl_sessions, teachcl_messages TO teachcl_runtime;
+GRANT SELECT, INSERT, UPDATE ON teachcl_sessions TO teachcl_runtime;
+GRANT SELECT, INSERT ON teachcl_messages TO teachcl_runtime;
 ```
 
 The application does not create tables at runtime. The schema also adds the
 attempt fields to the tables created by v1.0.0. Review existing data and any
 migration errors with the database administrator before starting the new app.
+The application only appends chat messages. The runtime role therefore needs
+no UPDATE or DELETE privilege on `teachcl_messages`. It updates session status
+and analysis in `teachcl_sessions`, so that table requires UPDATE.
 
 ## Run with Docker
 
